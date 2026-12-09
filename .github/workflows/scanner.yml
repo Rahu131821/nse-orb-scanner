@@ -6,14 +6,29 @@ on:
     - cron: '50 3 * * 1-5'
   workflow_dispatch: # Manual test run ke liye button
 
+permissions:
+  contents: write
+
 jobs:
   run-scanner:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 355
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Keep schedule alive (60-day rule bypass)
+        continue-on-error: true
+        run: |
+          if [ "$(date +%u)" = "1" ]; then
+            date > .keepalive
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add .keepalive
+            git commit -m "Keep scanner active" || true
+            git push || true
+          fi
 
       - name: Setup Python
         uses: actions/setup-python@v5
