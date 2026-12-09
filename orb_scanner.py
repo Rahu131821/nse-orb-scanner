@@ -88,11 +88,17 @@ STOCK_GROUPS = {
     ]
 }
 
-TOP_N = 3                # Har index aur industry se Top 3 Gainers aur Top 3 Losers
-GAP_WARNING_PCT = 1.5    # 1.5% se zyada gap par warning
-MAX_CANDLE_PCT = 1.5     # 1.5% se badi 15m candle par NO TRADE
-CHECK_INTERVAL = 60      # Har 60 second mein fast breakout check
-MAX_RUNTIME_MINS = 335   # GitHub 6-hour limit se pehle safe exit
+# --- STRICT BEST-ORB FILTER SETTINGS ---
+TOP_N = 3                # Har group/industry se max Top 3 Gainers & Top 3 Losers
+MIN_MOVE_PCT = 0.50      # Flat stocks reject: Gainer >= +0.50%, Loser <= -0.50%
+MAX_GAP_PCT = 1.50       # 1.5% se zyada gap wale stocks skip
+MIN_CANDLE_PCT = 0.35    # 0.35% se chhoti dead 15m candle skip
+MAX_CANDLE_PCT = 1.50    # 1.5% se badi overextended 15m candle skip
+MIN_BODY_RATIO = 0.40    # Breakout 15m candle ki body >= 40% honi chahiye
+MIN_VOL_MULT = 1.10      # Breakout volume pichli post-ORB candles ke avg se >= 1.1x
+LAST_SIGNAL_TIME = "14:30"  # 2:30 PM ke baad naye intraday alerts band
+CHECK_INTERVAL = 60      # Har 60 second mein closed 15m candle check
+MAX_RUNTIME_MINS = 335
 IST = pytz.timezone("Asia/Kolkata")
 # ============================================
 
@@ -126,9 +132,14 @@ def extract_ticker_df(batch_df, ticker):
     required = ["Open", "High", "Low", "Close"]
     if not all(col in sub.columns for col in required):
         return pd.DataFrame()
-    return sub.dropna(subset=required)
+    sub = sub.dropna(subset=required)
+    if "Volume" not in sub.columns:
+        sub["Volume"] = 0
+    else:
+        sub["Volume"] = sub["Volume"].fillna(0)
+    return sub
 
-def download_in_chunks(tickers, period, interval, chunk_size=60):
+def download_in_chunks(tickers, period, interval, chunk_size=50):
     data_map = {}
     unique_tickers = list(dict.fromkeys(tickers))
     for i in range(0, len(unique_tickers), chunk_size):
@@ -148,7 +159,7 @@ def download_in_chunks(tickers, period, interval, chunk_size=60):
                     break
             except Exception as e:
                 print("Chunk download error:", e)
-            time.sleep(5)
+            time.sleep(4)
 
         if batch is None or batch.empty:
             continue
@@ -164,7 +175,8 @@ def build_orb_watchlist():
     tickers = [f"{s}.NS" for s in all_symbols]
     today = datetime.now(IST).date()
 
-    data_map = download_in_chunks(tickers, period="5d", interval="15m", chunk_size=60)
+    # 5m data se exact 09:15-09:30 ORB candle banate hain (15m mismatch bug fix)
+    data_map = download_in_chunks(tickers, period="5d", interval="5m", chunk_size=50)
     if not data_map:
         return {}, 0
 
@@ -182,30 +194,48 @@ def build_orb_watchlist():
             continue
 
         today_found += 1
-        first_candle = today_df.iloc[0]
-        prev_close = float(prev_df.iloc[-1]["Close"])
 
-        orb_open = float(first_candle["Open"])
-        orb_high = float(first_candle["High"])
-        orb_low = float(first_candle["Low"])
-        orb_close = float(first_candle["Close"])
+        # Exact 09:15, 09:20, 09:25 bars verify karein
+        times = today_df.index.strftime("%H:%M")
+        orb_bars = today_df[(times >= "09:15") & (times < "09:30")]
+        if orb_bars.empty or "09:15" not in set(orb_bars.index.strftime("%H:%M")):
+            continue
+
+        prev_close = float(prev_df.iloc[-1]["Close"])
+        orb_open = float(orb_bars.iloc[0]["Open"])
+        orb_high = float(orb_bars["High"].max())
+        orb_low = float(orb_bars["Low"].min())
+        orb_close = float(orb_bars.iloc[-1]["Close"])
+        orb_vol = float(orb_bars["Volume"].sum())
+
+        orb_range = orb_high - orb_low
+        if orb_open <= 0 or prev_close <= 0 or orb_range <= 0:
+            continue
 
         pchange = ((orb_close - prev_close) / prev_close) * 100
         gap_pct = ((orb_open - prev_close) / prev_close) * 100
-        orb_range = orb_high - orb_low
-        candle_pct = (orb_range / orb_open) * 100 if orb_open else 999
+        candle_pct = (orb_range / orb_open) * 100
         one_third = orb_range / 3.0
+
+        valid_orb = (
+            MIN_CANDLE_PCT <= candle_pct <= MAX_CANDLE_PCT
+            and abs(gap_pct) < MAX_GAP_PCT
+        )
 
         symbol_stats[sym] = {
             "symbol": sym,
             "pchange": pchange,
+            "open": orb_open,
+            "close": orb_close,
             "high": orb_high,
             "low": orb_low,
+            "range": orb_range,
+            "orb_vol": orb_vol,
             "upper_third": orb_high - one_third,
             "lower_third": orb_low + one_third,
             "gap_pct": gap_pct,
             "candle_pct": candle_pct,
-            "valid": candle_pct <= MAX_CANDLE_PCT,
+            "valid": valid_orb,
             "alerted": False
         }
 
@@ -215,31 +245,144 @@ def build_orb_watchlist():
         if not items:
             continue
 
-        items.sort(key=lambda x: x["pchange"], reverse=True)
-        selected = [(x, f"{group_name} (Top Gainer {x['pchange']:+.2f}%)") for x in items[:TOP_N]]
-        selected += [(x, f"{group_name} (Top Loser {x['pchange']:+.2f}%)") for x in items[-TOP_N:]]
+        # Sirf strong Top Gainers (green 15m candle + >= 0.50% move) -> LONG only
+        gainers = [
+            x for x in items
+            if x["valid"] and x["pchange"] >= MIN_MOVE_PCT and x["close"] > x["open"]
+        ]
+        gainers.sort(key=lambda x: x["pchange"], reverse=True)
 
-        for item, tag in selected:
+        # Sirf strong Top Losers (red 15m candle + <= -0.50% move) -> SHORT only
+        losers = [
+            x for x in items
+            if x["valid"] and x["pchange"] <= -MIN_MOVE_PCT and x["close"] < x["open"]
+        ]
+        losers.sort(key=lambda x: x["pchange"])
+
+        selected = [
+            (x, "LONG", f"{group_name} (Top Gainer {x['pchange']:+.2f}%)")
+            for x in gainers[:TOP_N]
+        ] + [
+            (x, "SHORT", f"{group_name} (Top Loser {x['pchange']:+.2f}%)")
+            for x in losers[:TOP_N]
+        ]
+
+        for item, side, tag in selected:
             sym = item["symbol"]
-            if item["valid"]:
-                if sym in orb_map:
-                    if tag not in orb_map[sym]["tags"]:
-                        orb_map[sym]["tags"].append(tag)
-                else:
-                    entry = dict(item)
-                    entry["tags"] = [tag]
-                    orb_map[sym] = entry
+            if sym in orb_map:
+                if tag not in orb_map[sym]["tags"]:
+                    orb_map[sym]["tags"].append(tag)
             else:
-                print(f"Skipped {sym} ({group_name}): 15m candle {item['candle_pct']:.2f}% (> {MAX_CANDLE_PCT}%)")
+                entry = dict(item)
+                entry["side"] = side
+                entry["tags"] = [tag]
+                orb_map[sym] = entry
 
     return orb_map, today_found
 
+def check_confirmed_15m_breakout(today_5m, info, now_ist):
+    if today_5m is None or today_5m.empty:
+        return None
+
+    today_5m = to_ist(today_5m).sort_index()
+    today_date = now_ist.date()
+    today_5m = today_5m[today_5m.index.date == today_date]
+    if today_5m.empty:
+        return None
+
+    # Intraday VWAP calculate karein
+    tp = (today_5m["High"] + today_5m["Low"] + today_5m["Close"]) / 3.0
+    cum_vol = today_5m["Volume"].cumsum()
+    vwap_series = (tp * today_5m["Volume"]).cumsum() / cum_vol.replace(0, pd.NA)
+
+    # Exact 15-minute candles banayein (09:15, 09:30, 09:45, 10:00...)
+    df_15m = today_5m.resample("15min", origin="start_day", offset="15min").agg({
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+        "Volume": "sum"
+    }).dropna(subset=["Open", "High", "Low", "Close"])
+
+    # Sirf COMPLETED (closed) post-ORB 15m candles (09:30 ke baad)
+    post_orb = df_15m[
+        (df_15m.index.strftime("%H:%M") >= "09:30")
+        & (df_15m.index + pd.Timedelta(minutes=15) <= now_ist)
+    ]
+    if post_orb.empty:
+        return None
+
+    latest = post_orb.iloc[-1]
+    candle_start = latest.name
+    candle_end = candle_start + pd.Timedelta(minutes=15)
+
+    o = float(latest["Open"])
+    h = float(latest["High"])
+    l = float(latest["Low"])
+    c = float(latest["Close"])
+    v = float(latest["Volume"])
+
+    c_range = h - l
+    if c_range <= 0:
+        return None
+
+    # 1. Strong candle body check (doji/weak wick breakout reject)
+    body_ratio = abs(c - o) / c_range
+    if body_ratio < MIN_BODY_RATIO:
+        return None
+
+    # 2. Volume confirmation
+    if len(post_orb) == 1:
+        if info["orb_vol"] > 0 and v < 0.25 * info["orb_vol"]:
+            return None
+    else:
+        prior_avg_vol = float(post_orb.iloc[:-1]["Volume"].mean())
+        if prior_avg_vol > 0 and v < MIN_VOL_MULT * prior_avg_vol:
+            return None
+
+    # 3. VWAP at candle close
+    vwap_slice = vwap_series[vwap_series.index < candle_end].dropna()
+    if vwap_slice.empty:
+        return None
+    vwap_val = float(vwap_slice.iloc[-1])
+
+    # 4. Direction-aligned breakout + no overextended chase
+    if info["side"] == "LONG":
+        if (
+            c > info["high"]
+            and c > o
+            and c > vwap_val
+            and (c - info["high"]) <= info["range"]
+        ):
+            return {
+                "side": "LONG",
+                "price": c,
+                "vwap": vwap_val,
+                "candle_time": f"{candle_start.strftime('%H:%M')}-{candle_end.strftime('%H:%M')}"
+            }
+
+    elif info["side"] == "SHORT":
+        if (
+            c < info["low"]
+            and c < o
+            and c < vwap_val
+            and (info["low"] - c) <= info["range"]
+        ):
+            return {
+                "side": "SHORT",
+                "price": c,
+                "vwap": vwap_val,
+                "candle_time": f"{candle_start.strftime('%H:%M')}-{candle_end.strftime('%H:%M')}"
+            }
+
+    return None
+
 def main():
     start_ts = time.time()
-    print("Cloud ORB Scanner Started...")
-    send_telegram("🚀 <b>Cloud NSE ORB Scanner Started!</b>\nAll Indices + All Sectors scan ke liye 9:30 AM candle lock hone ka wait kar raha hai...")
+    print("Refined Cloud ORB Scanner Started...")
+    send_telegram("🚀 <b>Refined NSE ORB Scanner Started!</b>\n9:30 AM exact 5m-built ORB lock hone ka wait kar raha hai...")
 
-    while datetime.now(IST).strftime("%H:%M") < "09:31":
+    while datetime.now(IST).strftime("%H:%M") < "09:32":
         time.sleep(15)
 
     orb_map, today_found = build_orb_watchlist()
@@ -248,74 +391,74 @@ def main():
         return
 
     if not orb_map:
-        send_telegram("⚠️ Aaj koi bhi Top Gainer/Loser 1.5% ORB candle filter mein pass nahi hua.")
+        send_telegram("⚠️ Aaj koi bhi stock strict Best-ORB filter (Move >= 0.5%, Gap < 1.5%, Candle 0.35%-1.5%) mein pass nahi hua.")
         return
 
-    valid_list = ", ".join(orb_map.keys())
+    long_syms = [s for s, d in orb_map.items() if d["side"] == "LONG"]
+    short_syms = [s for s, d in orb_map.items() if d["side"] == "SHORT"]
+
     send_telegram(
-        f"✅ <b>9:30 AM ORB Locked!</b>\n"
+        f"✅ <b>9:30 AM Best-ORB Watchlist Locked!</b>\n"
         f"Groups Scanned: {len(STOCK_GROUPS)} (Indices + All Industries)\n"
-        f"Valid Stocks ({len(orb_map)}): {valid_list}\n"
-        f"⚡ Har 60 sec mein breakout monitoring shuru ho gayi hai."
+        f"🟢 <b>LONG Watch ({len(long_syms)}):</b> {', '.join(long_syms) if long_syms else 'None'}\n"
+        f"🔴 <b>SHORT Watch ({len(short_syms)}):</b> {', '.join(short_syms) if short_syms else 'None'}\n"
+        f"⚡ Confirmed 15m Close + VWAP + Volume monitoring active (till {LAST_SIGNAL_TIME})."
     )
 
-    while datetime.now(IST).strftime("%H:%M") <= "15:10":
+    while datetime.now(IST).strftime("%H:%M") <= LAST_SIGNAL_TIME:
         if (time.time() - start_ts) / 60 >= MAX_RUNTIME_MINS:
             break
 
         active_syms = [s for s, info in orb_map.items() if not info["alerted"]]
         if not active_syms:
-            send_telegram("✅ Saare shortlisted stocks ke alerts bhej diye gaye hain. Scanner stopped.")
+            send_telegram("✅ Watchlist ke saare high-quality setups trigger ho chuke hain. Scanner stopped.")
             return
 
         tickers = [f"{s}.NS" for s in active_syms]
+        now_ist = datetime.now(IST)
+
         try:
-            live_map = download_in_chunks(tickers, period="1d", interval="1m", chunk_size=60)
+            live_map = download_in_chunks(tickers, period="1d", interval="5m", chunk_size=50)
             for sym in active_syms:
                 info = orb_map[sym]
-                sub = live_map.get(f"{sym}.NS")
-                if sub is None or sub.empty:
+                sig = check_confirmed_15m_breakout(live_map.get(f"{sym}.NS"), info, now_ist)
+                if not sig:
                     continue
 
-                last_close = float(sub.iloc[-1]["Close"])
+                info["alerted"] = True
                 category_text = " | ".join(info["tags"])
-                gap_warn = (
-                    f"\n⚠️ <b>GAP WARNING:</b> {info['gap_pct']:+.2f}%"
-                    if abs(info["gap_pct"]) >= GAP_WARNING_PCT
-                    else f"\nGap: {info['gap_pct']:+.2f}%"
-                )
 
-                if last_close > info["high"]:
-                    info["alerted"] = True
+                if sig["side"] == "LONG":
                     msg = (
-                        f"🟢 <b>LONG SIGNAL: {sym}</b>\n"
+                        f"🟢 <b>BEST LONG ORB: {sym}</b>\n"
                         f"Category: {category_text}\n"
-                        f"Entry: ₹{last_close:.2f}\n"
+                        f"15m Breakout Candle: {sig['candle_time']}\n"
+                        f"ORB Range: ₹{info['low']:.2f} - ₹{info['high']:.2f}\n"
+                        f"Entry (15m Close): ₹{sig['price']:.2f}\n"
                         f"1/3 SL: ₹{info['upper_third']:.2f}\n"
-                        f"15m Candle: {info['candle_pct']:.2f}% (Valid)"
-                        f"{gap_warn}"
+                        f"VWAP: ₹{sig['vwap']:.2f} (Above ✅)\n"
+                        f"15m ORB: {info['candle_pct']:.2f}% | Gap: {info['gap_pct']:+.2f}%"
                     )
-                    send_telegram(msg)
-                    print(msg)
-
-                elif last_close < info["low"]:
-                    info["alerted"] = True
+                else:
                     msg = (
-                        f"🔴 <b>SHORT SIGNAL: {sym}</b>\n"
+                        f"🔴 <b>BEST SHORT ORB: {sym}</b>\n"
                         f"Category: {category_text}\n"
-                        f"Entry: ₹{last_close:.2f}\n"
+                        f"15m Breakout Candle: {sig['candle_time']}\n"
+                        f"ORB Range: ₹{info['low']:.2f} - ₹{info['high']:.2f}\n"
+                        f"Entry (15m Close): ₹{sig['price']:.2f}\n"
                         f"1/3 SL: ₹{info['lower_third']:.2f}\n"
-                        f"15m Candle: {info['candle_pct']:.2f}% (Valid)"
-                        f"{gap_warn}"
+                        f"VWAP: ₹{sig['vwap']:.2f} (Below ✅)\n"
+                        f"15m ORB: {info['candle_pct']:.2f}% | Gap: {info['gap_pct']:+.2f}%"
                     )
-                    send_telegram(msg)
-                    print(msg)
+
+                send_telegram(msg)
+                print(msg)
         except Exception as e:
             print("Scan loop error:", e)
 
         time.sleep(CHECK_INTERVAL)
 
-    send_telegram("🛑 Market closing time (3:10 PM). Cloud Scanner stopped.")
+    send_telegram("🛑 Intraday ORB window close (2:30 PM). Cloud Scanner stopped.")
 
 if __name__ == "__main__":
     main()
