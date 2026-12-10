@@ -2,8 +2,8 @@ name: NSE ORB Scanner
 
 on:
   schedule:
-    # Roz Mon-Fri subah 9:20 AM IST (3:50 AM UTC) par auto-start
-    - cron: '50 3 * * 1-5'
+    # Roz Mon-Fri subah 9:00 AM IST (3:30 AM UTC) par auto-start
+    - cron: '30 3 * * 1-5'
   workflow_dispatch: # Manual test run ke liye button
 
 permissions:
@@ -12,7 +12,7 @@ permissions:
 jobs:
   run-scanner:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 180
 
     steps:
       - name: Checkout code
