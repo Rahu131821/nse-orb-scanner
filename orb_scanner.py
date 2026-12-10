@@ -92,8 +92,8 @@ TOP_N = 3                # Har group aur industry se Top 3 Gainers aur Top 3 Los
 GAP_WARNING_PCT = 1.50   # 1.5% se zyada gap par warning
 MAX_CANDLE_PCT = 1.50    # First 15m candle <= 1.5% honi chahiye
 CHECK_INTERVAL = 60      # Har 60 sec mein closed 15m candle check
-MARKET_END_TIME = "15:15"
-MAX_RUNTIME_MINS = 340
+MARKET_END_TIME = "11:32"   # 11:15-11:30 wali aakhri candle check karke stop
+MAX_RUNTIME_MINS = 165
 IST = pytz.timezone("Asia/Kolkata")
 # ============================================
 
@@ -368,7 +368,7 @@ def main():
 
         time.sleep(CHECK_INTERVAL)
 
-    send_telegram("🛑 Market closing time (3:15 PM). Cloud Scanner stopped.")
+   send_telegram("🛑 Scan time khatam (11:30 AM). Cloud Scanner stopped.")
 
 if __name__ == "__main__":
     main()
