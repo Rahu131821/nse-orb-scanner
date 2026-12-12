@@ -88,14 +88,17 @@ STOCK_GROUPS = {
     ]
 }
 
-TOP_N = 3                # Har group aur industry se Top 3 Gainers aur Top 3 Losers
-GAP_WARNING_PCT = 1.50   # 1.5% se zyada gap par warning
-MAX_CANDLE_PCT = 1.50    # First 15m candle <= 1.5% honi chahiye
-CHECK_INTERVAL = 60      # Har 60 sec mein closed 15m candle check
+TOP_N = 3                   # Har group aur industry se Top 3 Gainers & Top 3 Losers
+GAP_WARNING_PCT = 1.50      # 1.5% se zyada gap par warning
+MAX_CANDLE_PCT = 1.50       # First 15m ORB candle <= 1.5%
+MIN_BODY_RATIO = 0.30       # Breakout candle mein kam se kam 30% solid body ho
+BREAKOUT_BUFFER_PCT = 0.05  # ORB High/Low ke 0.05% clear bahar closing zaroori
+CHECK_INTERVAL = 60         # Har 60 sec mein closed 15m candle check
 MARKET_END_TIME = "11:32"   # 11:15-11:30 wali aakhri candle check karke stop
 MAX_RUNTIME_MINS = 165
 IST = pytz.timezone("Asia/Kolkata")
 # ============================================
+
 
 def send_telegram(msg):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
@@ -104,12 +107,20 @@ def send_telegram(msg):
     except Exception as e:
         print("Telegram Error:", e)
 
+
 def to_ist(df):
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC").tz_convert(IST)
     else:
         df.index = df.index.tz_convert(IST)
     return df
+
+
+def get_dates(df):
+    if df.index.tz is None:
+        return df.index.date
+    return df.index.tz_convert(IST).date
+
 
 def extract_ticker_df(batch_df, ticker):
     if batch_df is None or batch_df.empty:
@@ -129,6 +140,7 @@ def extract_ticker_df(batch_df, ticker):
         return pd.DataFrame()
     return sub.dropna(subset=required)
 
+
 def download_in_chunks(tickers, period, interval, chunk_size=50):
     data_map = {}
     unique_tickers = list(dict.fromkeys(tickers))
@@ -141,6 +153,7 @@ def download_in_chunks(tickers, period, interval, chunk_size=50):
                     chunk,
                     period=period,
                     interval=interval,
+                    auto_adjust=False,
                     group_by="ticker",
                     threads=True,
                     progress=False
@@ -160,42 +173,83 @@ def download_in_chunks(tickers, period, interval, chunk_size=50):
                 data_map[t] = sub
     return data_map
 
+
 def build_orb_watchlist():
     all_symbols = list(dict.fromkeys(s for syms in STOCK_GROUPS.values() for s in syms))
     tickers = [f"{s}.NS" for s in all_symbols]
     today = datetime.now(IST).date()
 
-    # Exact 9:15-9:30 ORB box 5m bars se build hota hai (zero mismatch)
-    data_map = download_in_chunks(tickers, period="5d", interval="5m", chunk_size=50)
-    if not data_map:
+    # Exact NSE Open/Prev Close + full 9:15-9:30 wicks ke liye 1d, 1m aur 15m merge
+    d1_map = download_in_chunks(tickers, period="5d", interval="1d", chunk_size=50)
+    m1_map = download_in_chunks(tickers, period="1d", interval="1m", chunk_size=50)
+    m15_map = download_in_chunks(tickers, period="1d", interval="15m", chunk_size=50)
+
+    if not m1_map and not m15_map:
         return {}, 0
 
     symbol_stats = {}
     today_found = 0
 
     for sym in all_symbols:
-        sub = data_map.get(f"{sym}.NS")
-        if sub is None or sub.empty:
+        ticker = f"{sym}.NS"
+        d1 = d1_map.get(ticker)
+        m1 = m1_map.get(ticker)
+        m15 = m15_map.get(ticker)
+
+        if d1 is None or d1.empty:
             continue
-        sub = to_ist(sub).sort_index()
-        today_df = sub[sub.index.date == today]
-        prev_df = sub[sub.index.date < today]
-        if today_df.empty or prev_df.empty:
+
+        d1 = d1.sort_index()
+        d1_dates = get_dates(d1)
+        prev_d1 = d1[d1_dates < today]
+        today_d1 = d1[d1_dates == today]
+        if prev_d1.empty:
+            continue
+
+        prev_close = float(prev_d1.iloc[-1]["Close"])
+        official_open = float(today_d1.iloc[-1]["Open"]) if not today_d1.empty else None
+
+        m1_orb = pd.DataFrame()
+        if m1 is not None and not m1.empty:
+            m1 = to_ist(m1).sort_index()
+            m1_today = m1[m1.index.date == today]
+            if not m1_today.empty:
+                m1_times = m1_today.index.strftime("%H:%M")
+                m1_orb = m1_today[(m1_times >= "09:15") & (m1_times < "09:30")]
+
+        m15_orb = pd.DataFrame()
+        if m15 is not None and not m15.empty:
+            m15 = to_ist(m15).sort_index()
+            m15_today = m15[m15.index.date == today]
+            if not m15_today.empty:
+                m15_orb = m15_today[m15_today.index.strftime("%H:%M") == "09:15"]
+
+        if m1_orb.empty and m15_orb.empty:
             continue
 
         today_found += 1
 
-        times = today_df.index.strftime("%H:%M")
-        orb_bars = today_df[(times >= "09:15") & (times < "09:30")]
-        bar_times = set(orb_bars.index.strftime("%H:%M"))
-        if orb_bars.empty or "09:15" not in bar_times or "09:25" not in bar_times:
-            continue
+        highs = []
+        lows = []
+        if not m1_orb.empty:
+            highs.append(float(m1_orb["High"].max()))
+            lows.append(float(m1_orb["Low"].min()))
+        if not m15_orb.empty:
+            highs.append(float(m15_orb["High"].max()))
+            lows.append(float(m15_orb["Low"].min()))
 
-        prev_close = float(prev_df.iloc[-1]["Close"])
-        orb_open = float(orb_bars.iloc[0]["Open"])
-        orb_high = float(orb_bars["High"].max())
-        orb_low = float(orb_bars["Low"].min())
-        orb_close = float(orb_bars.iloc[-1]["Close"])
+        if official_open and official_open > 0:
+            orb_open = official_open
+            highs.append(official_open)
+            lows.append(official_open)
+        elif not m1_orb.empty:
+            orb_open = float(m1_orb.iloc[0]["Open"])
+        else:
+            orb_open = float(m15_orb.iloc[0]["Open"])
+
+        orb_high = max(highs)
+        orb_low = min(lows)
+        orb_close = float(m1_orb.iloc[-1]["Close"]) if not m1_orb.empty else float(m15_orb.iloc[0]["Close"])
 
         orb_range = orb_high - orb_low
         if orb_open <= 0 or prev_close <= 0 or orb_range <= 0:
@@ -242,44 +296,66 @@ def build_orb_watchlist():
 
     return orb_map, today_found
 
+
 def check_15m_orb_breakout(today_5m, info, now_ist):
     if today_5m is None or today_5m.empty:
         return None
 
     today_5m = to_ist(today_5m).sort_index()
+    today_5m = today_5m[~today_5m.index.duplicated(keep="last")]
     today_5m = today_5m[today_5m.index.date == now_ist.date()]
     if today_5m.empty:
         return None
 
-    # Exact 15-minute candles banayein (09:15, 09:30, 09:45, 10:00...)
     df_15m = today_5m.resample("15min").agg({
         "Open": "first",
         "High": "max",
         "Low": "min",
         "Close": "last"
-    }).dropna(subset=["Open", "High", "Low", "Close"])
+    })
+    df_15m["bar_count"] = today_5m["Close"].resample("15min").count()
+    df_15m = df_15m.dropna(subset=["Open", "High", "Low", "Close"])
 
-    # Sirf closed post-ORB 15m candles (close hone ke 1 min baad confirm)
+    # Sirf poori tarah closed post-ORB 15m candles (teeno 5m bars complete hon)
     post_orb = df_15m[
         (df_15m.index.strftime("%H:%M") >= "09:30")
         & (df_15m.index + pd.Timedelta(minutes=16) <= now_ist)
+        & (df_15m["bar_count"] == 3)
     ]
     if post_orb.empty:
         return None
 
     latest = post_orb.iloc[-1]
+    o = float(latest["Open"])
+    h = float(latest["High"])
+    l = float(latest["Low"])
     c = float(latest["Close"])
+
+    c_range = h - l
+    if c_range <= 0:
+        return None
+
+    body_ratio = abs(c - o) / c_range
+    if body_ratio < MIN_BODY_RATIO:
+        return None
+
     candle_start = latest.name
     candle_end = candle_start + pd.Timedelta(minutes=15)
     candle_time = f"{candle_start.strftime('%H:%M')}-{candle_end.strftime('%H:%M')}"
 
-    if c > info["high"]:
+    long_trigger = info["high"] * (1 + BREAKOUT_BUFFER_PCT / 100.0)
+    short_trigger = info["low"] * (1 - BREAKOUT_BUFFER_PCT / 100.0)
+
+    # Proper Green Body Close above ORB High
+    if c > o and c > long_trigger:
         return {"side": "LONG", "price": c, "candle_time": candle_time}
 
-    if c < info["low"]:
+    # Proper Red Body Close below ORB Low
+    if c < o and c < short_trigger:
         return {"side": "SHORT", "price": c, "candle_time": candle_time}
 
     return None
+
 
 def main():
     start_ts = time.time()
@@ -304,10 +380,10 @@ def main():
 
     valid_list = ", ".join(orb_map.keys())
     send_telegram(
-        f"✅ <b>9:15-9:30 AM ORB Locked!</b>\n"
+        f"✅ <b>9:15-9:30 AM Exact ORB Locked!</b>\n"
         f"Groups Scanned: {len(STOCK_GROUPS)} (Indices + All Industries)\n"
         f"Valid Stocks ({len(orb_map)}): {valid_list}\n"
-        f"⚡ Pure din ({MARKET_END_TIME} tak) Upper ya Lower 15m breakout aate hi alert milega."
+        f"⚡ 9:30 AM se 11:30 AM tak proper 15m Body Close breakout aate hi alert milega."
     )
 
     while datetime.now(IST).strftime("%H:%M") <= MARKET_END_TIME:
@@ -368,7 +444,8 @@ def main():
 
         time.sleep(CHECK_INTERVAL)
 
-   send_telegram("🛑 Scan time khatam (11:30 AM). Cloud Scanner stopped.")
+    send_telegram("🛑 Scan time khatam (11:30 AM). Cloud Scanner stopped.")
+
 
 if __name__ == "__main__":
     main()
